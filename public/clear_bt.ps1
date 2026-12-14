@@ -33,6 +33,7 @@ $DeletedFiles = 0
 $DeletedFolders = 0
 $SkippedLinks = 0
 $PreservedShortcuts = 0
+$PreservedDotItems = 0
 $Errors = 0
 
 Write-Output '================================'
@@ -65,7 +66,7 @@ if (-not $principal.IsInRole(
 # --------------------------------------------------
 
 if (-not $ConfirmCleanup) {
-    throw 'Cleanup authorization missing.'
+    throw 'Cleanup authorization missing. Run with -ConfirmCleanup.'
 }
 
 # --------------------------------------------------
@@ -83,9 +84,20 @@ function Remove-ProfileItem {
 
         $Item.Refresh()
 
-        # Never follow junctions or symbolic links.
+        # NEVER DELETE DOT-PREFIXED FILES OR FOLDERS.
+        if ($Item.Name.StartsWith('.')) {
+
+            $script:PreservedDotItems++
+
+            Write-Output "PRESERVED DOT ITEM: $($Item.FullName)"
+            return
+        }
+
+        # NEVER FOLLOW JUNCTIONS OR SYMBOLIC LINKS.
         if ($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+
             $script:SkippedLinks++
+            Write-Output "SKIPPED LINK: $($Item.FullName)"
             return
         }
 
@@ -121,7 +133,6 @@ function Remove-ProfileItem {
                 -Force -ErrorAction Stop
 
             $script:DeletedFolders++
-
         }
 
         # FILE
@@ -210,8 +221,7 @@ function Clear-PreservedFolder {
         }
     }
 
-    # IMPORTANT:
-    # The parent folder itself is NEVER deleted here.
+    # Parent folder is never deleted.
 }
 
 # --------------------------------------------------
@@ -235,6 +245,14 @@ foreach ($item in $items) {
         continue
     }
 
+    # Preserve ALL dot-prefixed root items.
+    if ($item.Name.StartsWith('.')) {
+
+        $PreservedDotItems++
+        Write-Output "PRESERVED DOT ITEM: $($item.Name)"
+        continue
+    }
+
     # Preserve Windows profile registry files.
     if ($item.Name -match '^(NTUSER\.DAT|NTUSER\.INI)(\.|$)') {
 
@@ -242,7 +260,7 @@ foreach ($item in $items) {
         continue
     }
 
-    # Standard folders: clean their contents, never delete parent.
+    # Preserve standard folders, clean their contents.
     if ($item.Name -in $PreserveFolders) {
 
         Clear-PreservedFolder -FolderName $item.Name
@@ -257,7 +275,7 @@ foreach ($item in $items) {
         continue
     }
 
-    # Remove everything else from the profile root.
+    # Remove everything else.
     Write-Output "REMOVING: $($item.Name)"
 
     Remove-ProfileItem -Item $item
@@ -321,16 +339,7 @@ try {
 
         foreach ($recycleItem in $recycleItems) {
 
-            try {
-
-                Remove-ProfileItem -Item $recycleItem
-
-            }
-            catch {
-
-                $Errors++
-                Write-Output "RECYCLE BIN ERROR: $($_.Exception.Message)"
-            }
+            Remove-ProfileItem -Item $recycleItem
         }
 
         Write-Output 'Recycle Bin cleanup attempted.'
@@ -360,6 +369,7 @@ Write-Output "Profile: $Profile"
 Write-Output "Deleted files: $DeletedFiles"
 Write-Output "Deleted folders: $DeletedFolders"
 Write-Output "Preserved shortcuts: $PreservedShortcuts"
+Write-Output "Preserved dot items: $PreservedDotItems"
 Write-Output "Skipped links: $SkippedLinks"
 Write-Output "Errors: $Errors"
 
@@ -378,6 +388,7 @@ foreach ($folder in $PreserveFolders) {
 }
 
 Write-Output ''
+Write-Output 'ALL DOT-PREFIXED ITEMS: PRESERVED'
 
 if ($Errors -gt 0) {
 
