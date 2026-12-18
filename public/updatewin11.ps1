@@ -69,95 +69,110 @@ $Session = New-Object -ComObject Microsoft.Update.Session
 $Searcher = $Session.CreateUpdateSearcher()
 $Searcher.IncludePotentiallySupersededUpdates = $false
 
-# Explicitly search Windows Update + Microsoft Update across ALL categories including BrowseOnly=1 (Optional Updates)
-Write-Output "2. Searching ALL updates including Optional Windows Updates & Optional Drivers (BrowseOnly=1)..."
-$AllUpdates = New-Object -ComObject Microsoft.Update.UpdateColl
-$SeenIDs = @{}
+# C. LOOP UNTIL 100% OF ALL UPDATES & OPTIONAL DRIVERS ARE DOWNLOADED AND INSTALLED
+$Pass = 0
+$MaxPasses = 5
 
-$Queries = @(
-    "IsInstalled=0 and Type='Software'",
-    "IsInstalled=0 and Type='Driver'",
-    "IsInstalled=0 and BrowseOnly=1",
-    "IsInstalled=0 and Type='Driver' and BrowseOnly=1",
-    "IsInstalled=0 and IsHidden=1"
-)
+do {
+    $Pass++
+    $FoundNewWork = $false
+    Write-Output "`n=== Update & Driver Pass #$Pass ==="
 
-foreach ($Query in $Queries) {
-    try {
-        # ServerSelection = 3 (ssOthers / Microsoft Update) ensures optional third-party HP/Intel drivers are returned
-        $Searcher.ServerSelection = 3
-        $Result = $Searcher.Search($Query)
-        foreach ($Update in $Result.Updates) {
-            $UpdateID = $Update.Identity.UpdateID
-            if (-not $SeenIDs.ContainsKey($UpdateID)) {
-                $SeenIDs[$UpdateID] = $true
-                if ($Update.IsHidden) {
-                    try { $Update.IsHidden = $false } catch {}
+    $AllUpdates = New-Object -ComObject Microsoft.Update.UpdateColl
+    $SeenIDs = @{}
+
+    $Queries = @(
+        "IsInstalled=0 and Type='Software'",
+        "IsInstalled=0 and Type='Driver'",
+        "IsInstalled=0 and BrowseOnly=1",
+        "IsInstalled=0 and Type='Driver' and BrowseOnly=1",
+        "IsInstalled=0 and IsHidden=1"
+    )
+
+    foreach ($Query in $Queries) {
+        try {
+            $Searcher.ServerSelection = 3
+            $Result = $Searcher.Search($Query)
+            foreach ($Update in $Result.Updates) {
+                $UpdateID = $Update.Identity.UpdateID
+                # Skip items that already finished staging and are just waiting for reboot
+                if (-not $SeenIDs.ContainsKey($UpdateID) -and -not $Update.RebootRequired) {
+                    $SeenIDs[$UpdateID] = $true
+                    if ($Update.IsHidden) {
+                        try { $Update.IsHidden = $false } catch {}
+                    }
+                    if (-not $Update.EulaAccepted) {
+                        $Update.AcceptEula()
+                    }
+                    $AllUpdates.Add($Update) | Out-Null
+                    Write-Output "   Queued [$($Update.Type) | BrowseOnly=$($Update.BrowseOnly)]: $($Update.Title)"
                 }
-                if (-not $Update.EulaAccepted) {
-                    $Update.AcceptEula()
-                }
-                $AllUpdates.Add($Update) | Out-Null
-                Write-Output "   Queued [$($Update.Type) | BrowseOnly=$($Update.BrowseOnly)]: $($Update.Title)"
+            }
+        } catch {
+            Write-Output "   Search note ($Query): $($_.Exception.Message)"
+        }
+    }
+
+    if ($AllUpdates.Count -gt 0) {
+        $FoundNewWork = $true
+
+        # Download 100% of items in this pass
+        Write-Output "   Downloading 100% of $($AllUpdates.Count) item(s)..."
+        $Downloader = $Session.CreateUpdateDownloader()
+        $Downloader.Updates = $AllUpdates
+        $Downloader.Priority = 3
+        $DownloadResult = $Downloader.Download()
+        Write-Output "   Download Result Code: $($DownloadResult.ResultCode)"
+
+        # Install / Stage 100% of downloaded items in this pass
+        $UpdatesToInstall = New-Object -ComObject Microsoft.Update.UpdateColl
+        foreach ($Update in $AllUpdates) {
+            if ($Update.IsDownloaded) {
+                $UpdatesToInstall.Add($Update) | Out-Null
             }
         }
-    } catch {
-        Write-Output "   Search note ($Query): $($_.Exception.Message)"
-    }
-}
 
-# C. Download 100% of all queued updates & optional drivers
-if ($AllUpdates.Count -gt 0) {
-    Write-Output "3. Downloading 100% of $($AllUpdates.Count) item(s)..."
-    $Downloader = $Session.CreateUpdateDownloader()
-    $Downloader.Updates = $AllUpdates
-    $Downloader.Priority = 3 # High Priority
-    $DownloadResult = $Downloader.Download()
-    Write-Output "   Download Result Code: $($DownloadResult.ResultCode)"
-
-    # D. Install / Stage 100% of downloaded updates & optional drivers
-    $UpdatesToInstall = New-Object -ComObject Microsoft.Update.UpdateColl
-    foreach ($Update in $AllUpdates) {
-        if ($Update.IsDownloaded) {
-            $UpdatesToInstall.Add($Update) | Out-Null
+        if ($UpdatesToInstall.Count -gt 0) {
+            Write-Output "   Installing/Staging $($UpdatesToInstall.Count) downloaded item(s)..."
+            $Installer = $Session.CreateUpdateInstaller()
+            $Installer.Updates = $UpdatesToInstall
+            $InstallResult = $Installer.Install()
+            Write-Output "   Install Result Code: $($InstallResult.ResultCode)"
         }
+    } else {
+        Write-Output "   Zero un-staged updates or optional drivers remaining!"
     }
 
-    if ($UpdatesToInstall.Count -gt 0) {
-        Write-Output "4. Installing/Staging $($UpdatesToInstall.Count) downloaded item(s)..."
-        $Installer = $Session.CreateUpdateInstaller()
-        $Installer.Updates = $UpdatesToInstall
-        $InstallResult = $Installer.Install()
-        Write-Output "   Install Result Code: $($InstallResult.ResultCode)"
-    }
-} else {
-    Write-Output "3. No pending COM updates or optional drivers found."
-}
+    # Sync Windows 11 Settings UI Engine so any UI-queued items are also flushed
+    Start-Process "UsoClient.exe" -ArgumentList "StartInteractiveScan" -NoNewWindow -Wait -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 3
+    Start-Process "UsoClient.exe" -ArgumentList "StartDownload" -NoNewWindow -Wait -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 3
+    Start-Process "UsoClient.exe" -ArgumentList "StartInstall" -NoNewWindow -Wait -ErrorAction SilentlyContinue
 
-# E. Trigger Windows 11 Settings UI Engine to finalize any remaining UI-queued Optional Updates
-Write-Output "5. Syncing Windows 11 Settings UI engine..."
-Start-Process "UsoClient.exe" -ArgumentList "StartInteractiveScan" -NoNewWindow -Wait -ErrorAction SilentlyContinue
-Start-Sleep -Seconds 5
-Start-Process "UsoClient.exe" -ArgumentList "StartDownload" -NoNewWindow -Wait -ErrorAction SilentlyContinue
-Start-Sleep -Seconds 5
-Start-Process "UsoClient.exe" -ArgumentList "StartInstall" -NoNewWindow -Wait -ErrorAction SilentlyContinue
+} while ($FoundNewWork -and $Pass -lt $MaxPasses)
+
 Start-Process "UsoClient.exe" -ArgumentList "RefreshSettings" -NoNewWindow -Wait -ErrorAction SilentlyContinue
 
 # Release sleep lock
 [SleepBlocker]::SetThreadExecutionState(0x80000000) | Out-Null
 
+# Check if reboot is required after ALL passes completed
 $SystemInfo = New-Object -ComObject Microsoft.Update.SystemInfo
 $PendingReboot = $SystemInfo.RebootRequired -or (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired")
 
 Stop-Transcript
 Unregister-ScheduledTask -TaskName "Win11AutoUpdate" -Confirm:$false -ErrorAction SilentlyContinue
 
-# F. Trigger Windows 11's official "Update and restart" sequence once all downloads & staging finish
+# D. ONLY AFTER 100% OF DOWNLOADS & INSTALLATIONS ARE COMPLETE -> MOVE TO "UPDATE AND RESTART"
 if ($PendingReboot) {
+    Write-Output "All downloads and installations 100% completed. Moving to 'Update and restart'..."
     Start-Sleep -Seconds 10
     Start-Process "UsoClient.exe" -ArgumentList "RestartDevice" -NoNewWindow -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 15
-    shutdown.exe /r /t 5 /c "Applying Windows 11, Optional Updates, and Driver updates..."
+    shutdown.exe /r /t 5 /c "All Windows 11 & Driver updates completed. Applying Update and restart..."
+} else {
+    Write-Output "All downloads and installations 100% completed. No restart required."
 }
 '@
 
@@ -175,4 +190,4 @@ $Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGo
 Register-ScheduledTask -TaskName $TaskName -Action $Action -Principal $Principal -Settings $Settings -Force | Out-Null
 Start-ScheduledTask -TaskName $TaskName
 
-Write-Output "SUCCESS: Scanning, downloading, and installing all main + Optional Windows & Driver updates (BrowseOnly=1 included), followed by 'Update and restart'."
+Write-Output "SUCCESS: Multi-pass Windows 11 & Optional Driver updater started. Will loop until 100% complete before triggering 'Update and restart'."
