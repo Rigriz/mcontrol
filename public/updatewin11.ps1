@@ -1,14 +1,28 @@
+param(
+    [switch]$ConfirmCleanup
+)
 
-#Requires -RunAsAdministrator
+$ErrorActionPreference = 'Stop'
 
-Write-Host "Starting full Windows 11 & Driver update (Sleep Disabled)..." -ForegroundColor Cyan
+# 1. Disable sleep & display timeout so downloads never interrupt
+powercfg /change standby-timeout-ac 0
+powercfg /change hibernate-timeout-ac 0
+powercfg /change monitor-timeout-ac 0
 
-# ==============================================================================
-# 1. PREVENT SYSTEM FROM SLEEPING DURING DOWNLOAD & INSTALL
-# ==============================================================================
-Write-Host "1. Preventing system sleep and display timeout..." -ForegroundColor Yellow
+# 2. Trigger Windows 11 Settings UI engine ('Download & install' optional/feature items)
+Start-Process "UsoClient.exe" -ArgumentList "StartInteractiveScan" -NoNewWindow
+Start-Sleep -Seconds 5
+Start-Process "UsoClient.exe" -ArgumentList "StartDownload" -NoNewWindow
+Start-Process "UsoClient.exe" -ArgumentList "StartInstall" -NoNewWindow
 
-# Use Windows Kernel API (SetThreadExecutionState) to keep system awake while script runs
+# 3. Create local worker script to bypass WinRM restrictions on Windows Update API
+$WorkDir = "C:\ProgramData\Win11AutoUpdate"
+if (-not (Test-Path $WorkDir)) { New-Item -Path $WorkDir -ItemType Directory -Force | Out-Null }
+$WorkerScript = "$WorkDir\RunUpdate.ps1"
+
+$WorkerContent = @'
+Start-Transcript -Path "C:\ProgramData\Win11AutoUpdate\UpdateLog.txt" -Force
+
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
@@ -17,82 +31,67 @@ public class SleepBlocker {
     public static extern uint SetThreadExecutionState(uint esFlags);
 }
 "@
-# ES_CONTINUOUS (0x80000000) | ES_SYSTEM_REQUIRED (0x00000001) | ES_DISPLAY_REQUIRED (0x00000002)
 [SleepBlocker]::SetThreadExecutionState(0x80000000 -bor 0x00000001 -bor 0x00000002) | Out-Null
 
-# Also set active power scheme AC standby/hibernate timeouts to 0 (Never)
-powercfg /change standby-timeout-ac 0
-powercfg /change hibernate-timeout-ac 0
+# Enable Microsoft Update (pulls Optional Drivers & extra Windows 11 updates)
+$ServiceManager = New-Object -ComObject Microsoft.Update.ServiceManager
+try { $ServiceManager.AddService2("7971f918-a847-4430-9279-4a52d1efe18d", 7, "") | Out-Null } catch {}
 
+# Search, Accept EULAs, Download 100%, and Install everything
+$Session = New-Object -ComObject Microsoft.Update.Session
+$Searcher = $Session.CreateUpdateSearcher()
+$SearchResult = $Searcher.Search("IsInstalled=0 and IsHidden=0")
 
-# ==============================================================================
-# 2. ENSURE PSWINDOWSUPDATE MODULE IS INSTALLED & UPDATED
-# ==============================================================================
-[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+if ($SearchResult.Updates.Count -gt 0) {
+    $UpdatesToDownload = New-Object -ComObject Microsoft.Update.UpdateColl
+    foreach ($Update in $SearchResult.Updates) {
+        Write-Output "Queued: $($Update.Title)"
+        if (-not $Update.EulaAccepted) { $Update.AcceptEula() }
+        $UpdatesToDownload.Add($Update) | Out-Null
+    }
 
-if (-not (Get-PackageProvider -Name NuGet -ErrorAction SilentlyContinue)) {
-    Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force | Out-Null
+    Write-Output "Downloading 100% of updates and drivers..."
+    $Downloader = $Session.CreateUpdateDownloader()
+    $Downloader.Updates = $UpdatesToDownload
+    $Downloader.Download() | Out-Null
+
+    $UpdatesToInstall = New-Object -ComObject Microsoft.Update.UpdateColl
+    foreach ($Update in $SearchResult.Updates) {
+        if ($Update.IsDownloaded) { $UpdatesToInstall.Add($Update) | Out-Null }
+    }
+
+    if ($UpdatesToInstall.Count -gt 0) {
+        Write-Output "Installing $($UpdatesToInstall.Count) updates..."
+        $Installer = $Session.CreateUpdateInstaller()
+        $Installer.Updates = $UpdatesToInstall
+        $Installer.Install() | Out-Null
+    }
 }
 
-if (-not (Get-Module -ListAvailable -Name PSWindowsUpdate)) {
-    Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
-    Install-Module -Name PSWindowsUpdate -Force -Confirm:$false
-}
-
-Import-Module PSWindowsUpdate
-
-
-# ==============================================================================
-# 3. ENABLE OPTIONAL / DRIVER UPDATES & TRIGGER WINDOWS UPDATE SCAN
-# ==============================================================================
-Write-Host "2. Enabling Microsoft Update & Optional Driver downloads..." -ForegroundColor Yellow
-
-# Ensure Windows Update is not blocking driver downloads via policy
-$WUPolicyPath = "HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate"
-if (Test-Path $WUPolicyPath) {
-    Remove-ItemProperty -Path $WUPolicyPath -Name "ExcludeWUDriversInQualityUpdate" -ErrorAction SilentlyContinue
-}
-
-# Register Microsoft Update Service (required for Optional Drivers & extra updates)
-$MUServiceID = "7971f918-a847-4430-9279-4a52d1efe18d"
-Add-WUServiceManager -ServiceID $MUServiceID -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
-
-# Trigger native Windows Update scan (UsoClient) to populate "Download & install" items
-Start-Process -FilePath "UsoClient.exe" -ArgumentList "StartInteractiveScan" -NoNewWindow -Wait -ErrorAction SilentlyContinue
-
-
-# ==============================================================================
-# 4. DOWNLOAD 100% OF ALL UPDATES & OPTIONAL DRIVERS FIRST
-# ==============================================================================
-Write-Host "3. Scanning and downloading 100% of all updates (including Optional & Drivers)..." -ForegroundColor Cyan
-
-# -ServiceID $MUServiceID : Pulls Windows updates + Optional Drivers + Preview updates
-# -WithHidden             : Includes updates marked as optional/hidden in the UI
-# -Download               : Forces 100% download before attempting any installation
-$Updates = Get-WindowsUpdate -ServiceID $MUServiceID -WithHidden -AcceptAll -Download -Verbose
-
-if ($Updates.Count -eq 0) {
-    Write-Host "`nNo pending updates or drivers found. System is up to date!" -ForegroundColor Green
-} else {
-    Write-Host "`nDownloaded $($Updates.Count) update(s). Installing everything now..." -ForegroundColor Yellow
-    
-    # ==========================================================================
-    # 5. INSTALL ALL DOWNLOADED UPDATES WITHOUT REBOOTING EARLY
-    # ==========================================================================
-    Install-WindowsUpdate -ServiceID $MUServiceID -WithHidden -AcceptAll -Install -IgnoreReboot -Verbose
-}
-
-
-# ==============================================================================
-# 6. RESTORE SLEEP EXECUTION STATE & RESTART ONLY AFTER EVERYTHING IS DONE
-# ==============================================================================
-# Release the thread execution lock
 [SleepBlocker]::SetThreadExecutionState(0x80000000) | Out-Null
 
-if (Get-WURebootStatus -Silent) {
-    Write-Host "`nAll downloads and installations complete! Restarting PC in 15 seconds..." -ForegroundColor Green
-    Start-Sleep -Seconds 15
+$SystemInfo = New-Object -ComObject Microsoft.Update.SystemInfo
+$PendingReboot = $SystemInfo.RebootRequired -or (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired")
+
+Stop-Transcript
+Unregister-ScheduledTask -TaskName "Win11AutoUpdate" -Confirm:$false -ErrorAction SilentlyContinue
+
+if ($PendingReboot) {
+    Start-Sleep -Seconds 10
     Restart-Computer -Force
-} else {
-    Write-Host "`nAll updates installed successfully! No restart required." -ForegroundColor Green
 }
+'@
+
+Set-Content -Path $WorkerScript -Value $WorkerContent -Encoding UTF8 -Force
+
+# 4. Run immediately as NT AUTHORITY\SYSTEM via Scheduled Task
+$TaskName = "Win11AutoUpdate"
+Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+$Action = New-ScheduledTaskAction -Execute "PowerShell.exe" -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$WorkerScript`""
+$Principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit (New-TimeSpan -Hours 4)
+
+Register-ScheduledTask -TaskName $TaskName -Action $Action -Principal $Principal -Settings $Settings -Force | Out-Null
+Start-ScheduledTask -TaskName $TaskName
+
+Write-Output "SUCCESS: Windows 11 & Driver update started in background (Sleep disabled, auto-reboot enabled)."
