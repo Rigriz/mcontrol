@@ -10,7 +10,7 @@ find "$USER_HOME/Documents"  -mindepth 1 -delete 2>/dev/null
 find "$USER_HOME/Pictures"   -mindepth 1 -delete 2>/dev/null
 find "$USER_HOME/Videos"     -mindepth 1 -delete 2>/dev/null
 find "$USER_HOME/Music"      -mindepth 1 -delete 2>/dev/null
-
+find "$USER_HOME/Templates"  -mindepth 1 -delete 2>/dev/null
 find "$USER_HOME" -maxdepth 1 -mindepth 1 -type d \
     ! -name Desktop \
     ! -name Downloads \
