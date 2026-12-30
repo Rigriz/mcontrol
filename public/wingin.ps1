@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
-$url = 'http://172.16.17.5:8000'
+$url = 'http://172.16.17.5:8000/wingspan.exe'
 $installer = Join-Path $env:TEMP 'wingspan.exe'
 
 try {
